@@ -203,6 +203,31 @@ class PanelMqttPublisher:
             retain=True,
         )
 
+    def republish_state(
+        self,
+        zones: Mapping[str, Mapping[str, Any]],
+        last_arming_changes: Mapping[int, Mapping[str, Any]],
+    ) -> None:
+        """Republish every retained state topic from the live panel stores.
+
+        Called on each successful broker (re)connect. Whatever happened while
+        the broker was away (it restarted without persistence, or this server
+        started first and nothing was ever delivered), subscribers end up
+        with the current picture: every known zone (when zone publishing is
+        enabled, with its discovery config sent again) and the latest arming
+        change of every partition.
+
+        Runs on the MQTT network thread while the panel thread may be
+        updating the stores, so iterate over snapshots.
+        """
+        # A broker that lost its retained store also lost the discovery
+        # configs; forget what was sent so they go out again.
+        self._discovered_zones.clear()
+        for zone in list(zones.values()):
+            self.publish_zone(zone)
+        for partition, change in list(last_arming_changes.items()):
+            self.publish_arming_change(partition, change)
+
     def _publish_zone_discovery(self, payload: Mapping[str, Any]) -> None:
         """Publish a Home Assistant MQTT discovery config for a zone, once."""
         number = payload["number"]

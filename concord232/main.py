@@ -22,6 +22,11 @@ except ImportError:
 
 LOG_FORMAT = "%(asctime)-15s %(module)s %(levelname)s %(message)s"
 
+# Backoff, in seconds, between MQTT (re)connect attempts: paho starts at the
+# minimum and doubles after every failed attempt up to the maximum.
+_MQTT_RECONNECT_MIN_DELAY = 1
+_MQTT_RECONNECT_MAX_DELAY = 60
+
 
 def _load_user_names(
     config: configparser.ConfigParser, logger: logging.Logger
@@ -96,23 +101,87 @@ def _setup_mqtt(
         publisher.status_topic, publisher.offline_payload(), qos=1, retain=True
     )
 
+    # What the connection callbacks last logged at warning. An outage (the
+    # broker down at startup, a broker restart, a refused login) is reported
+    # once at warning and its retries only at debug, so a long outage does
+    # not fill the log. All three callbacks run on paho's network thread.
+    outage_logged = False
+
     def _on_connect(_client: Any, _userdata: Any, _flags: Any, rc: Any) -> None:
         # Fires on every connect, including paho's automatic reconnects.
         # The birth must be republished here: a broker disconnect publishes
         # the retained last-will "offline", and a silent reconnect would
         # otherwise leave it in place forever while zone states keep flowing.
-        if rc == 0:
+        # The retained state follows it, so subscribers see the current
+        # picture however long the broker was unreachable.
+        nonlocal outage_logged
+        if rc != 0:
+            logger.log(
+                logging.DEBUG if outage_logged else logging.WARNING,
+                "MQTT connect refused rc=%s; will keep retrying",
+                rc,
+            )
+            outage_logged = True
+            return
+        logger.info("MQTT connected to %s:%s", host, port)
+        outage_logged = False
+        # paho re-raises an exception from this callback and that would end
+        # its network thread, and with it all reconnecting.
+        try:
             publisher.publish_online()
-        else:
-            logger.warning("MQTT connect refused rc=%s", rc)
+            publisher.republish_state(ctrl.zones, ctrl.last_arming_changes)
+        except Exception:
+            logger.exception("MQTT state republish after connect failed")
+
+    def _on_connect_fail(_client: Any, _userdata: Any) -> None:
+        # The broker could not be reached at all (down, no route, DNS). paho
+        # retries on its own with the backoff set below.
+        nonlocal outage_logged
+        logger.log(
+            logging.DEBUG if outage_logged else logging.WARNING,
+            "MQTT broker %s:%s is unreachable; retrying in the background "
+            "every %s to %s seconds",
+            host,
+            port,
+            _MQTT_RECONNECT_MIN_DELAY,
+            _MQTT_RECONNECT_MAX_DELAY,
+        )
+        outage_logged = True
+
+    def _on_disconnect(_client: Any, _userdata: Any, rc: Any) -> None:
+        nonlocal outage_logged
+        if rc == 0:
+            return
+        logger.log(
+            logging.DEBUG if outage_logged else logging.WARNING,
+            "MQTT connection to %s:%s lost rc=%s; reconnecting in the background",
+            host,
+            port,
+            rc,
+        )
+        outage_logged = True
 
     client.on_connect = _on_connect
+    client.on_connect_fail = _on_connect_fail
+    client.on_disconnect = _on_disconnect
+    client.reconnect_delay_set(
+        min_delay=_MQTT_RECONNECT_MIN_DELAY, max_delay=_MQTT_RECONNECT_MAX_DELAY
+    )
+    # connect_async only records where to connect; the network thread started
+    # by loop_start makes the attempt and keeps retrying, both when the broker
+    # is unreachable at startup and after any later disconnect. Only invalid
+    # settings (empty host, port out of range) raise here.
     try:
-        client.connect(host, port, 60)
+        client.connect_async(host, port, 60)
     except Exception:
-        logger.exception("MQTT connect failed; continuing without MQTT")
+        logger.exception(
+            "MQTT settings rejected host=%r port=%r; continuing without MQTT",
+            host,
+            port,
+        )
         return
-    client.loop_start()
+    # Handlers are registered before the first attempt and stay registered
+    # whether or not it succeeds.
     ctrl.register_message_handler("ALARM", publisher.publish_alarm)
     ctrl.register_message_handler(
         "ARM_LEVEL", make_arming_change_handler(publisher, ctrl.last_arming_changes)
@@ -123,6 +192,7 @@ def _setup_mqtt(
         zone_handler = make_zone_handler(publisher, ctrl.zones)
         ctrl.register_message_handler("ZONE_STATUS", zone_handler)
         ctrl.register_message_handler("ZONE_DATA", zone_handler)
+    client.loop_start()
     logger.info(
         "MQTT panel events enabled prefix=%s host=%s:%s zones=%s discovery=%s",
         topic_prefix,
