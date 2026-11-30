@@ -12,8 +12,8 @@ changes still pending upstream as r26D PRs #2 (server container image),
 Home Assistant discovery, plus an MQTT birth-on-reconnect fix). If those
 PRs are ever merged upstream, this fork will reconverge.
 
-A multi-arch server image is published on every push to `main` or
-`docker-image`: `ghcr.io/bharat/concord232`.
+A multi-arch server image is published on every push to `main`:
+`ghcr.io/bharat/concord232:latest` (see [Image tags](#image-tags)).
 
 This is a tool to let you interact with your GE Concord 4 alarm panel via
 the RS232 Automation module.
@@ -36,11 +36,28 @@ A container image of the server is built from this repository and published to G
 docker run -d --name concord232 \
   --device /dev/ttyUSB0 \
   -p 5007:5007 \
-  ghcr.io/r26d/concord232:main \
+  ghcr.io/bharat/concord232:latest \
   --serial /dev/ttyUSB0 --listen 0.0.0.0 --port 5007
 ```
 
-Any server flag can be appended to the command, including the MQTT options. When `--serial` is a ser2net/RFC2217 URL, the `--device` mapping is not needed. Images are tagged with the branch name on branch pushes, the version plus `latest` on `v*` release tags, and the commit sha for pinning.
+Any server flag can be appended to the command, including the MQTT options. When `--serial` is a ser2net/RFC2217 URL, the `--device` mapping is not needed.
+
+### Image tags
+
+Images are published to `ghcr.io/bharat/concord232` for amd64 and arm64 by `.github/workflows/docker-image.yml`:
+
+| Tag | Published when | Use it for |
+|---|---|---|
+| `:latest` | Every push to `main`. | Production. Only code that has been merged to `main` gets here. If an updater such as Watchtower follows this tag, a merge to `main` is a deployment. |
+| `:sha-<short>` | Every push to `main` or of a `v*` tag. | Pinning to one exact commit, or rolling back. |
+| `:<version>` (for example `:0.16.8`) | Every push of a `v*` tag. | Pinning to a release. A release tag does not move `:latest`. |
+| `:next` | Only when the workflow is run by hand (Actions, "Build server image", "Run workflow") with the `ref` input set to the branch or tag to build. | Trying a risky or one-way change on a real system before it is merged. It always holds the most recent manual build, whatever branch that was. |
+| `:next-<run_number>` | Together with `:next`, one per manual run. | Pinning to one specific trial build, so a later manual run cannot replace it underneath you. |
+| `:docker-image` | No longer published. | Nothing new. This is the tag production ran on before `:latest` existed. The image already in the registry stays there untouched, so a system that still uses it keeps running, but it will never receive another update. Switch such a system to `:latest` by hand. |
+
+Tags are never derived from branch names, so tags that earlier versions of the workflow produced that way (such as `:main`) are no longer updated. A manual run never moves `:latest`.
+
+The `docker-image` branch is frozen. GitHub runs the workflow file found on the branch being pushed or selected, and that branch still carries the old file, so a push to it, or a manual run with "Use workflow from" set to it, would still republish `:docker-image`. Do not push to it, and leave "Use workflow from" on `main` when running the workflow by hand.
 
 ## Installing Your Local Version
 
